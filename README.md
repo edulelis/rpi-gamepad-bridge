@@ -326,6 +326,13 @@ AutoEnable=true
 
 Then `bt-autoconnect.sh` connects directly to known MACs. No scanning needed — won't interfere with anyone else's headphones or speakers.
 
+### Dynamic controller changes
+
+The server watches `/dev/input/js*`. When a controller connects or disconnects,
+it restarts itself so no reader remains attached to a stale device node. The
+Windows client reconnects automatically and exposes one virtual Xbox 360
+controller for each controller currently connected to the Pi.
+
 ---
 
 ## Result: Automated Gaming
@@ -336,8 +343,8 @@ Then `bt-autoconnect.sh` connects directly to known MACs. No scanning needed —
 | PC boots | GamepadBridge task starts (invisible) |
 | Pi boots (WiFi) | BT auto-connects 4 controllers |
 | Pi boots | Gamepad server starts, waits for Windows client |
-| Controllers turned on | BT auto-pairs, appears as `/dev/input/js0-3` |
-| Client connects | 4× Xbox 360 virtual controllers created |
+| Controllers turned on/off | Pi refreshes its reader for the current `/dev/input/js*` set |
+| Client connects | One Xbox 360 virtual controller is created per connected controller |
 | Open any game | XInput works natively |
 
 **Software: 100% open source**  
