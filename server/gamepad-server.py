@@ -1,146 +1,138 @@
 #!/usr/bin/env python3
-"""
-Gamepad Server - runs on Raspberry Pi
-Reads /dev/input/js* and streams via TCP to Windows
-"""
-import socket
-import json
-import struct
+"""Read connected Linux joysticks and stream their state to Windows."""
+
 import glob
-import time
-import threading
+import json
 import os
+import socket
+import struct
+import sys
+import threading
+import time
 
 PORT = 9876
+DEVICE_POLL_SECONDS = 0.5
+
+
+def controller_paths():
+    return tuple(sorted(glob.glob("/dev/input/js*")))
+
+
+def controller_name(device_path):
+    index = os.path.basename(device_path).removeprefix("js")
+    try:
+        with open(f"/sys/class/input/js{index}/device/name", "r") as name_file:
+            return name_file.read().strip()
+    except OSError:
+        return "Unknown"
+
 
 def read_gamepad(device_path):
-    """Read raw events from a gamepad device."""
     try:
-        with open(device_path, 'rb') as f:
-            while True:
-                # Linux joystick event: 8 bytes (time, value, type, number)
-                # struct js_event: time(4) + value(2) + type(1) + number(1) = 8 bytes
-                # But real format has 4-byte time, 2-byte value, 1-byte type, 1-byte number
-                data = f.read(8)
-                if not data:
-                    break
-                time_val, value, evtype, number = struct.unpack('<IhBB', data)
-                # Strip down to the actual fields
-                evtype = evtype & 0x7f  # Clear init flag
-                yield (evtype, number, value)
-    except Exception as e:
-        print(f"[!] Error reading {device_path}: {e}")
+        with open(device_path, "rb") as device:
+            while data := device.read(8):
+                _, value, event_type, number = struct.unpack("<IhBB", data)
+                yield event_type & 0x7F, number, value
+    except OSError as error:
+        print(f"[!] Error reading {device_path}: {error}", flush=True)
 
-def get_controller_count():
-    """Count available controllers."""
-    devices = sorted(glob.glob('/dev/input/js*'))
-    return len(devices)
 
 class GamepadState:
-    """Track state of a single controller."""
-    def __init__(self, idx, device_path):
-        self.idx = idx
-        self.path = device_path
+    """Track state for one controller."""
+
+    def __init__(self, controller_id, device_path):
+        self.controller_id = controller_id
+        self.name = controller_name(device_path)
         self.axes = {}
         self.buttons = {}
-        self.name = "Unknown"
-        # Try to get name
-        for line in open(f'/sys/class/input/js{idx}/device/name', 'r'):
-            self.name = line.strip()
 
-    def update(self, evtype, number, value):
-        if evtype == 1:  # Button
+    def update(self, event_type, number, value):
+        if event_type == 1:
             self.buttons[number] = value
-        elif evtype == 2:  # Axis
+        elif event_type == 2:
             self.axes[number] = value
 
     def to_json(self):
-        # Fill axes array (0-7 typical)
-        axes = [0] * 8
-        for k, v in self.axes.items():
-            if k < 8:
-                axes[k] = v
-        # Fill buttons array (0-31 typical)
-        buttons = [0] * 32
-        for k, v in self.buttons.items():
-            if k < 32:
-                buttons[k] = v
-        return json.dumps({
-            "id": self.idx,
-            "name": self.name,
-            "axes": axes,
-            "buttons": buttons
-        })
+        axes = [self.axes.get(index, 0) for index in range(8)]
+        buttons = [self.buttons.get(index, 0) for index in range(32)]
+        return json.dumps(
+            {
+                "id": self.controller_id,
+                "name": self.name,
+                "axes": axes,
+                "buttons": buttons,
+            }
+        )
+
+
+def restart_when_devices_change(expected_paths):
+    """Re-exec so no reader remains attached to a stale /dev/input/js* node."""
+    while True:
+        time.sleep(DEVICE_POLL_SECONDS)
+        if controller_paths() != expected_paths:
+            print("[!] Controller set changed; restarting the bridge.", flush=True)
+            os.execv(sys.executable, [sys.executable, *sys.argv])
+
 
 def main():
-    print("=== Gamepad Server (Pi -> Windows) ===")
-    
-    # Wait for controllers with retry loop
-    while True:
-        devices = sorted(glob.glob('/dev/input/js*'))
-        if devices:
-            break
-        print(f"[!] Nenhum controle. Aguardando... ({time.strftime('%H:%M:%S')})")
+    print("=== Gamepad Server (Pi -> Windows) ===", flush=True)
+
+    while not (devices := controller_paths()):
+        print(f"[!] No controllers. Waiting... ({time.strftime('%H:%M:%S')})", flush=True)
         time.sleep(3)
-    
-    print(f"[+] {len(devices)} controle(s) encontrados:")
-    for d in devices:
-        idx = int(d.replace('/dev/input/js', ''))
-        name = "Unknown"
-        try:
-            name = open(f'/sys/class/input/js{idx}/device/name', 'r').read().strip()
-        except:
-            pass
-        print(f"    js{idx}: {name}")
-    
-    # Start TCP server — re-accept after client disconnect
+
+    print(f"[+] {len(devices)} controller(s) found:", flush=True)
+    for device_path in devices:
+        print(f"    {os.path.basename(device_path)}: {controller_name(device_path)}", flush=True)
+
+    states = {}
+    state_lock = threading.Lock()
+
+    def reader_thread(device_path, controller_id):
+        state = GamepadState(controller_id, device_path)
+        with state_lock:
+            states[controller_id] = state
+        for event_type, number, value in read_gamepad(device_path):
+            with state_lock:
+                state.update(event_type, number, value)
+
+    for controller_id, device_path in enumerate(devices):
+        threading.Thread(
+            target=reader_thread,
+            args=(device_path, controller_id),
+            daemon=True,
+        ).start()
+
+    threading.Thread(
+        target=restart_when_devices_change,
+        args=(devices,),
+        daemon=True,
+    ).start()
+
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(('0.0.0.0', PORT))
+    server.bind(("0.0.0.0", PORT))
     server.listen(1)
-    print(f"\n[+] Aguardando conexao na porta {PORT}...")
-    print(f"    IP do Pi: {os.popen('hostname -I').read().strip()}")
+    print(f"[+] Waiting for a connection on port {PORT}...", flush=True)
 
     try:
         while True:
-            conn, addr = server.accept()
-            print(f"[+] Conectado: {addr}")
-
-            # Start reader threads for each controller
-            states = {}
-            lock = threading.Lock()
-
-            def reader_thread(dev_path, idx):
-                state = GamepadState(idx, dev_path)
-                with lock:
-                    states[idx] = state
-                for evtype, number, value in read_gamepad(dev_path):
-                    state.update(evtype, number, value)
-
-            threads = []
-            for i, dev in enumerate(devices):
-                t = threading.Thread(target=reader_thread, args=(dev, i), daemon=True)
-                t.start()
-                threads.append(t)
-
-            print("[+] Transmitindo...")
+            connection, address = server.accept()
+            print(f"[+] Connected: {address}", flush=True)
             try:
                 while True:
                     time.sleep(0.02)
-                    with lock:
-                        for idx, state in states.items():
-                            msg = state.to_json() + "\n"
-                            try:
-                                conn.sendall(msg.encode())
-                            except:
-                                raise
-            except:
-                print("[!] Cliente desconectou. Aguardando reconexao...")
-                conn.close()
-    except KeyboardInterrupt:
-        print("\n[+] Encerrando.")
+                    with state_lock:
+                        messages = [state.to_json() for state in states.values()]
+                    for message in messages:
+                        connection.sendall((message + "\n").encode())
+            except OSError:
+                print("[!] Client disconnected. Waiting for reconnection...", flush=True)
+            finally:
+                connection.close()
     finally:
         server.close()
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()
